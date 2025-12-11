@@ -13,8 +13,8 @@ from datetime import datetime
 if os.path.exists('.env'):
     load_dotenv()
 
-JSONBIN_URL = os.getenv("JSONBIN_URL")
-JSONBIN_API_KEY = os.getenv("JSONBIN_API_KEY")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
 BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0"))
 ALLOWED_CHANNEL = int(os.getenv("ALLOWED_CHANNEL", "0"))
@@ -24,8 +24,8 @@ OWNER_IDS = [int(id.strip()) for id in os.getenv("OWNER_IDS", "").split(",") if 
 
 # Validate required environment variables
 required_vars = {
-    "JSONBIN_URL": JSONBIN_URL,
-    "JSONBIN_API_KEY": JSONBIN_API_KEY,
+    "SUPABASE_URL": SUPABASE_URL,
+    "SUPABASE_SERVICE_KEY": SUPABASE_SERVICE_KEY,
     "DISCORD_BOT_TOKEN": BOT_TOKEN,
     "OWNER_IDS": OWNER_IDS
 }
@@ -36,90 +36,14 @@ if missing_vars:
 
 print(f"[INFO] Loaded {len(OWNER_IDS)} owner IDs: {OWNER_IDS}")
 
-JSONBIN_HEADERS = {
-    "Content-Type": "application/json",
-    "X-Master-Key": JSONBIN_API_KEY,
-    "X-Bin-Meta": "false"
+HEADERS = {
+    "apikey": SUPABASE_SERVICE_KEY,
+    "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+    "Content-Type": "application/json"
 }
 
+TABLE_URL = f"{SUPABASE_URL}/rest/v1/proxy_whitelist"
 WHITELIST_PAUSED = False
-
-# ============================
-# JSONBIN.IO FUNCTIONS
-# ============================
-def get_whitelist_data():
-    """Fetch whitelist data from JSONBin.io"""
-    try:
-        response = requests.get(JSONBIN_URL, headers=JSONBIN_HEADERS, timeout=10)
-        if response.status_code == 200:
-            data = response.json()
-            # Ensure we always return an array
-            if isinstance(data, list):
-                return data
-            else:
-                return []
-        else:
-            print(f"Error fetching data: {response.status_code}")
-            return []
-    except Exception as e:
-        print(f"Error fetching from JSONBin: {e}")
-        return []
-
-def update_whitelist_data(data):
-    """Update whitelist data on JSONBin.io"""
-    try:
-        response = requests.put(JSONBIN_URL, headers=JSONBIN_HEADERS, json=data, timeout=10)
-        return response.status_code == 200
-    except Exception as e:
-        print(f"Error updating JSONBin: {e}")
-        return False
-
-def get_ip_entry(ip):
-    """Get specific IP entry from whitelist"""
-    data = get_whitelist_data()
-    for entry in data:
-        if entry.get("ip") == ip:
-            return entry
-    return None
-
-def add_ip_entry(ip, expiry, comment):
-    """Add or update IP entry"""
-    data = get_whitelist_data()
-    
-    # Check if IP already exists
-    existing_index = -1
-    for i, entry in enumerate(data):
-        if entry.get("ip") == ip:
-            existing_index = i
-            break
-    
-    new_entry = {
-        "ip": ip,
-        "expiry": expiry,
-        "comment": comment
-    }
-    
-    if existing_index >= 0:
-        # Update existing entry
-        data[existing_index] = new_entry
-    else:
-        # Add new entry
-        data.append(new_entry)
-    
-    return update_whitelist_data(data)
-
-def remove_ip_entry(ip):
-    """Remove IP entry"""
-    data = get_whitelist_data()
-    new_data = [entry for entry in data if entry.get("ip") != ip]
-    
-    if len(new_data) != len(data):
-        return update_whitelist_data(new_data)
-    return False
-
-def get_all_ips():
-    """Get all IP entries"""
-    return get_whitelist_data()
 
 # ============================
 # ENHANCED LOGGING SYSTEM
@@ -210,6 +134,10 @@ def owner_only():
             return False
         return True
     return app_commands.check(predicate)
+
+def can_remove_ip(user_id: int) -> bool:
+    """Check if user can remove IPs (owners only)"""
+    return is_owner(user_id)
 
 # ============================
 # IP VALIDATION
@@ -337,23 +265,29 @@ async def help_cmd(interaction: discord.Interaction):
 @channel_only()
 async def checkip(interaction: discord.Interaction, ip: str):
     try:
-        entry = get_ip_entry(ip)
-        if not entry:
-            await interaction.response.send_message("IP not found.")
-            return
-
-        formatted = [{
-            "ip": entry["ip"],
-            "expiry_date": entry["expiry"],
-            "comment": entry["comment"]
-        }]
-
-        await interaction.response.send_message(
-            f"```json\n{json.dumps(formatted, indent=2)}\n```"
+        res = requests.get(
+            f"{TABLE_URL}?ip=eq.{ip}&select=ip,expiry,comment",
+            headers=HEADERS,
+            timeout=10
         )
+        data = res.json()
     except Exception as e:
         await interaction.response.send_message("❌ Database connection error.")
         return
+
+    if not data:
+        await interaction.response.send_message("IP not found.")
+        return
+
+    formatted = [{
+        "ip": data[0]["ip"],
+        "expiry_date": data[0]["expiry"],
+        "comment": data[0]["comment"]
+    }]
+
+    await interaction.response.send_message(
+        f"```json\n{json.dumps(formatted, indent=2)}\n```"
+    )
 
 # ============================
 # /viewIP (PUBLIC)
@@ -362,26 +296,33 @@ async def checkip(interaction: discord.Interaction, ip: str):
 @channel_only()
 async def viewip(interaction: discord.Interaction, ip: str):
     try:
-        entry = get_ip_entry(ip)
-        if not entry:
-            await interaction.response.send_message("IP not found.")
-            return
-
-        pretty = format_box_date(entry["expiry"])
-
-        box = (
-            "```\n"
-            "🌐 PROXY WHITELIST ENTRY\n"
-            "──────────────────────────\n"
-            f"IP:        {entry['ip']}\n"
-            f"Expiry:    {pretty}\n"
-            f"Comment:   {entry['comment']}\n"
-            "```"
+        res = requests.get(
+            f"{TABLE_URL}?ip=eq.{ip}&select=ip,expiry,comment",
+            headers=HEADERS,
+            timeout=10
         )
-        await interaction.response.send_message(box)
+        data = res.json()
     except Exception as e:
         await interaction.response.send_message("❌ Database connection error.")
         return
+
+    if not data:
+        await interaction.response.send_message("IP not found.")
+        return
+
+    entry = data[0]
+    pretty = format_box_date(entry["expiry"])
+
+    box = (
+        "```\n"
+        "🌐 PROXY WHITELIST ENTRY\n"
+        "──────────────────────────\n"
+        f"IP:        {entry['ip']}\n"
+        f"Expiry:    {pretty}\n"
+        f"Comment:   {entry['comment']}\n"
+        "```"
+    )
+    await interaction.response.send_message(box)
 
 # ============================
 # /listIPs (PUBLIC)
@@ -390,19 +331,25 @@ async def viewip(interaction: discord.Interaction, ip: str):
 @channel_only()
 async def listips(interaction: discord.Interaction):
     try:
-        data = get_all_ips()
-        formatted = [{
-            "ip": entry["ip"],
-            "expiry_date": entry["expiry"],
-            "comment": entry["comment"]
-        } for entry in data]
-
-        await interaction.response.send_message(
-            f"```json\n{json.dumps(formatted, indent=2)}\n```"
+        res = requests.get(
+            f"{TABLE_URL}?select=ip,expiry,comment",
+            headers=HEADERS,
+            timeout=10
         )
+        data = res.json()
     except Exception as e:
         await interaction.response.send_message("❌ Database connection error.")
         return
+
+    formatted = [{
+        "ip": row["ip"],
+        "expiry_date": row["expiry"],
+        "comment": row["comment"]
+    } for row in data]
+
+    await interaction.response.send_message(
+        f"```json\n{json.dumps(formatted, indent=2)}\n```"
+    )
 
 # ============================
 # /addIP (PUBLIC) - ADD IP TO WHITELIST
@@ -429,34 +376,46 @@ async def addip(
         return
 
     expiry = f"{year:04d}-{month:02d}-{day:02d}"
-    
+    payload = {"ip": ip, "expiry": expiry, "comment": comment}
+
     try:
         # Check if IP already exists
-        existing_entry = get_ip_entry(ip)
+        check_res = requests.get(
+            f"{TABLE_URL}?ip=eq.{ip}",
+            headers=HEADERS,
+            timeout=10
+        )
+        existing_data = check_res.json()
         
-        if existing_entry:
+        if existing_data:
+            # Update existing IP
+            res = requests.patch(
+                f"{TABLE_URL}?ip=eq.{ip}",
+                headers=HEADERS,
+                json=payload,
+                timeout=10
+            )
             action = "updated"
         else:
+            # Add new IP
+            res = requests.post(TABLE_URL, headers=HEADERS, json=payload, timeout=10)
             action = "added"
-        
-        # Add/update IP
-        success = add_ip_entry(ip, expiry, comment)
-        
-        if success:
-            # Send simple confirmation message ONLY to the user who added (ephemeral)
-            if action == "added":
-                await interaction.response.send_message(f"🟢 IP **{ip}** added.", ephemeral=True)
-            else:
-                await interaction.response.send_message(f"🟡 IP **{ip}** updated.", ephemeral=True)
-            
-            # Send detailed log to log channel (visible to everyone in log channel)
-            await send_log(bot, "ADD", ip, interaction.user, expiry, comment)
-        else:
-            await interaction.response.send_message("❌ Error saving IP to database.", ephemeral=True)
             
     except Exception as e:
         await interaction.response.send_message("❌ Database connection error.", ephemeral=True)
         return
+
+    if res.status_code in (200, 201, 204):
+        # Send simple confirmation message ONLY to the user who added (ephemeral)
+        if action == "added":
+            await interaction.response.send_message(f"🟢 IP **{ip}** added.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"🟡 IP **{ip}** updated.", ephemeral=True)
+        
+        # Send detailed log to log channel (visible to everyone in log channel)
+        await send_log(bot, "ADD", ip, interaction.user, expiry, comment)
+    else:
+        await interaction.response.send_message(f"❌ Error: {res.text}", ephemeral=True)
 
 # ============================
 # /removeIP (OWNER ONLY)
@@ -467,18 +426,18 @@ async def addip(
 @pause_check()
 async def removeip(interaction: discord.Interaction, ip: str):
     try:
-        success = remove_ip_entry(ip)
-        
-        if success:
-            # Send confirmation only to the user who removed
-            await interaction.response.send_message(f"🔴 IP **{ip}** removed.", ephemeral=True)
-            # Send log to log channel
-            await send_log(bot, "REMOVE", ip, interaction.user)
-        else:
-            await interaction.response.send_message("❌ IP not found or error removing.", ephemeral=True)
+        res = requests.delete(f"{TABLE_URL}?ip=eq.{ip}", headers=HEADERS, timeout=10)
     except Exception as e:
         await interaction.response.send_message("❌ Database connection error.", ephemeral=True)
         return
+
+    if res.status_code == 204:
+        # Send confirmation only to the user who removed
+        await interaction.response.send_message(f"🔴 IP **{ip}** removed.", ephemeral=True)
+        # Send log to log channel
+        await send_log(bot, "REMOVE", ip, interaction.user)
+    else:
+        await interaction.response.send_message(f"❌ Error: {res.text}", ephemeral=True)
 
 # ============================
 # /pause (OWNER ONLY)
